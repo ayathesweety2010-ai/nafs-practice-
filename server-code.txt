@@ -1,0 +1,395 @@
+/**
+ * NAFS Math Practice — Google Apps Script server.
+ * Data lives in the Google Sheet this script is attached to.
+ * Files in this Apps Script project: Code.gs (this file), Core.gs, Index.html
+ * The spreadsheet must contain the sheets from "NAFS Platform Database.xlsx"
+ * (Skills, Questions, Teachers, Students, Assignments, Submissions).
+ */
+var SCHEMA = {
+  teachers: ['id', 'username', 'name', 'passHash', 'salt', 'role', 'created'],
+  students: ['id', 'teacherId', 'name', 'className', 'grade', 'username', 'password', 'created'],
+  assignments: ['id', 'teacherId', 'skillIds', 'title', 'className', 'studentIds', 'numQuestions', 'dueDate', 'maxAttempts', 'showAnswers', 'timeLimit', 'created', 'active'],
+  attempts: ['id', 'assignmentId', 'studentId', 'teacherId', 'skillIds', 'questionIds', 'answers', 'score', 'total', 'percent', 'started', 'submitted', 'durationSec', 'status', 'perSkill'],
+  questions: ['id', 'skill', 'q', 'A', 'B', 'C', 'D', 'answer', 'explain', 'active', 'source', 'svg']
+};
+var SHEET_NAMES = { teachers: 'Teachers', students: 'Students', assignments: 'Assignments', attempts: 'Submissions', questions: 'Questions' };
+var READ_ONLY = { info: 1, login: 1, bootstrap: 1, listQuestions: 1, getAttempt: 1, studentHome: 1, getMyAttempt: 1, listTeachers: 1 };
+
+function doGet() {
+  try { HtmlService.createHtmlOutputFromFile('Index'); } catch (e) {
+    return ContentService.createTextOutput('NAFS Math Practice server is running. Open the school website to use it.');
+  }
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('NAFS Math Practice')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/** Optional: run once from the editor to check the sheets and fix their formatting. */
+function setup() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  Object.keys(SCHEMA).forEach(function (t) {
+    var sh = ss.getSheetByName(SHEET_NAMES[t]);
+    if (!sh) sh = ss.insertSheet(SHEET_NAMES[t]);
+    if (sh.getLastRow() === 0) {
+      sh.getRange(1, 1, 1, SCHEMA[t].length).setValues([SCHEMA[t]]).setFontWeight('bold').setBackground('#1d1672').setFontColor('#ffffff');
+      sh.setFrozenRows(1);
+    }
+    sh.getRange(1, 1, sh.getMaxRows(), SCHEMA[t].length).setNumberFormat('@');
+  });
+  CacheService.getScriptCache().remove('skills');
+  var n = ss.getSheetByName('Questions').getLastRow() - 1, k = getSkills().length;
+  return 'Ready: ' + k + ' skills and ' + n + ' questions.';
+}
+
+/** Skills come from the "Skills" sheet (id, grade, domain, standard, title, desc). */
+function getSkills() {
+  var c = CacheService.getScriptCache(), v = c.get('skills');
+  if (v) return JSON.parse(v);
+  var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Skills');
+  if (!sh || sh.getLastRow() < 2) throw new Error('The "Skills" sheet is missing. Upload the NAFS Platform Database file first.');
+  var vals = sh.getRange(2, 1, sh.getLastRow() - 1, 6).getValues();
+  var out = vals.filter(function (r) { return r[0]; }).map(function (r) { return { id: String(r[0]), grade: Number(r[1]), domain: String(r[2]), standard: String(r[3]), title: String(r[4]), desc: String(r[5]) }; });
+  try { c.put('skills', JSON.stringify(out), 3600); } catch (e) {}
+  return out;
+}
+
+/* ---------- sheet store (cached for one request) ---------- */
+function SheetStore() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet(), cache = {};
+  function sheet(t) { var sh = ss.getSheetByName(SHEET_NAMES[t]); if (!sh) { setup(); sh = ss.getSheetByName(SHEET_NAMES[t]); } return sh; }
+  function load(t) {
+    if (cache[t]) return cache[t];
+    var sh = sheet(t), n = sh.getLastRow(), cols = SCHEMA[t];
+    var vals = n > 1 ? sh.getRange(2, 1, n - 1, cols.length).getValues() : [];
+    var rows = [];
+    vals.forEach(function (v, i) {
+      if (v[0] === '' || v[0] === null) return;
+      var o = { _row: i + 2 }; cols.forEach(function (c, j) { o[c] = v[j] instanceof Date ? v[j].toISOString() : String(v[j]); }); rows.push(o);
+    });
+    cache[t] = rows; return rows;
+  }
+  function txt(v) { v = v == null ? '' : String(v); return /^[=+\-@']/.test(v) ? "'" + v : v; }
+  function toRow(t, o) { return SCHEMA[t].map(function (c) { return txt(o[c]); }); }
+  function writeRow(sh, row, vals) { var r = sh.getRange(row, 1, 1, vals.length); r.setNumberFormat('@'); r.setValues([vals]); }
+  return {
+    list: function (t) { return load(t); },
+    insert: function (t, o) {
+      var sh = sheet(t), row = sh.getLastRow() + 1;
+      if (row > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 200);
+      writeRow(sh, row, toRow(t, o));
+      var copy = JSON.parse(JSON.stringify(o)); SCHEMA[t].forEach(function (c) { copy[c] = copy[c] == null ? '' : String(copy[c]); });
+      copy._row = row; load(t).push(copy);
+    },
+    update: function (t, id, patch) {
+      var r = load(t).filter(function (x) { return String(x.id) === String(id); })[0]; if (!r) return;
+      Object.keys(patch).forEach(function (k) { r[k] = patch[k] == null ? '' : String(patch[k]); });
+      writeRow(sheet(t), r._row, toRow(t, r));
+    },
+    remove: function (t, id) {
+      var rows = load(t), r = rows.filter(function (x) { return String(x.id) === String(id); })[0]; if (!r) return;
+      sheet(t).deleteRow(r._row);
+      cache[t] = null;
+    }
+  };
+}
+var Sessions = {
+  put: function (k, v) { CacheService.getScriptCache().put('s_' + k, JSON.stringify(v), 21600); },
+  get: function (k) { if (!k) return null; var c = CacheService.getScriptCache(), v = c.get('s_' + k); if (v) c.put('s_' + k, v, 21600); return v ? JSON.parse(v) : null; },
+  drop: function (k) { CacheService.getScriptCache().remove('s_' + k); }
+};
+var Util = {
+  hash: function (s) { return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)); },
+  uuid: function () { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); },
+  now: function () { return new Date().toISOString(); }
+};
+
+/** Lets the website hosted elsewhere (e.g. GitHub Pages) talk to this sheet. */
+function doPost(e) {
+  var body = {}; try { body = JSON.parse(e.postData.contents); } catch (x) {}
+  var out = api(body.action, body.payload || {}, body.token || '');
+  return ContentService.createTextOutput(out).setMimeType(ContentService.MimeType.JSON);
+}
+
+/** Called from the page with google.script.run.api(action, payload, token) */
+function api(action, payload, token) {
+  var lock = null;
+  try {
+    if (!READ_ONLY[action]) { lock = LockService.getScriptLock(); lock.waitLock(20000); }
+    var core = NafsCore(SheetStore(), Sessions, Util, getSkills());
+    var data = core.handle(action, payload, token);
+    return JSON.stringify({ ok: true, data: strip(data) });
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e && e.message || e) });
+  } finally { if (lock) try { lock.releaseLock(); } catch (x) {} }
+}
+function strip(d) { return JSON.parse(JSON.stringify(d, function (k, v) { return k === '_row' || k === 'passHash' || k === 'salt' ? undefined : v; })); }
+/* NAFS Practice — shared application logic.
+   Runs on the server (Google Apps Script) and in the browser preview.
+   store:    {list(t), insert(t,o), update(t,id,patch), remove(t,id)}
+   sessions: {put(token,user), get(token), drop(token)}
+   util:     {hash(s), uuid(), now()} */
+function NafsCore(store, sessions, util, SKILLS) {
+  var T = { teachers: 'teachers', students: 'students', assignments: 'assignments', attempts: 'attempts', questions: 'questions' };
+  var WORDS = ['sun', 'star', 'moon', 'lion', 'bird', 'fish', 'kite', 'rose', 'tree', 'cake', 'ship', 'bear', 'leaf', 'rain', 'palm', 'blue', 'gold', 'nova'];
+  var LETTERS = ['A', 'B', 'C', 'D'];
+
+  function err(m) { throw new Error(m); }
+  function rnd(n) { return Math.floor(Math.random() * n); }
+  function byId(t, id) { var l = store.list(t); for (var i = 0; i < l.length; i++) if (String(l[i].id) === String(id)) return l[i]; return null; }
+  function skill(id) { for (var i = 0; i < SKILLS.length; i++) if (SKILLS[i].id === id) return SKILLS[i]; return null; }
+  function ids(s) { return String(s || '').split(',').filter(function (x) { return x; }); }
+  function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = rnd(i + 1), t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
+  function hashPw(pw, salt) { return util.hash(salt + '|' + pw); }
+  function pub(t) { return { id: t.id, username: t.username, name: t.name, role: t.role }; }
+  function clean(s, n) { return String(s == null ? '' : s).trim().slice(0, n || 200); }
+  function stuPub(s) { return { id: s.id, name: s.name, className: s.className, grade: s.grade, username: s.username, password: s.password, created: s.created }; }
+
+  function makeUsername(name, taken) {
+    var base = String(name).toLowerCase().split(/\s+/)[0].replace(/[^a-z]/g, '').slice(0, 8) || 'student';
+    for (var k = 0; k < 500; k++) {
+      var u = base + (100 + rnd(900));
+      if (!taken[u]) { taken[u] = 1; return u; }
+    }
+    return base + util.uuid().slice(0, 6);
+  }
+  function makePassword() { return WORDS[rnd(WORDS.length)] + (100 + rnd(900)); }
+
+  function visibleTo(a, s) {
+    if (String(a.active) === 'no') return false;
+    if (String(a.teacherId) !== String(s.teacherId)) return false;
+    if (ids(a.studentIds).indexOf(String(s.id)) >= 0) return true;
+    return !!a.className && a.className === s.className && !ids(a.studentIds).length;
+  }
+  function assignmentSkills(a) { return ids(a.skillIds); }
+  function questionsFor(skillIds) {
+    var all = store.list(T.questions), by = {};
+    all.forEach(function (q) { if (String(q.active) !== 'no' && skillIds.indexOf(q.skill) >= 0) (by[q.skill] = by[q.skill] || []).push(q); });
+    return by;
+  }
+  function pickQuestions(a) {
+    var sk = assignmentSkills(a), by = questionsFor(sk), n = Number(a.numQuestions) || 10, out = [];
+    var pools = sk.map(function (s) { return shuffle((by[s] || []).slice()); });
+    var i = 0, guard = 0;
+    while (out.length < n && guard < 5000) {
+      var p = pools[i % pools.length];
+      if (p && p.length) out.push(p.pop());
+      i++; guard++;
+      if (pools.every(function (x) { return !x || !x.length; })) break;
+    }
+    return shuffle(out);
+  }
+  function stripQ(q) { return { id: q.id, skill: q.skill, q: q.q, svg: q.svg || '', A: q.A, B: q.B, C: q.C, D: q.D }; }
+  function review(at, showAns) {
+    var qmap = {}; store.list(T.questions).forEach(function (q) { qmap[q.id] = q; });
+    var ans = String(at.answers || '').split(','), qs = ids(at.questionIds);
+    return qs.map(function (qid, i) {
+      var q = qmap[qid] || { id: qid, q: '(question removed)', A: '', B: '', C: '', D: '', answer: '' };
+      var r = stripQ(q); r.chosen = ans[i] || ''; r.correct = r.chosen && r.chosen === q.answer;
+      if (showAns) { r.answer = q.answer; r.explain = q.explain || ''; }
+      return r;
+    });
+  }
+  function attemptSummary(at) {
+    return { id: at.id, assignmentId: at.assignmentId, studentId: at.studentId, skillIds: at.skillIds, score: Number(at.score) || 0, total: Number(at.total) || 0, percent: Number(at.percent) || 0, started: at.started, submitted: at.submitted, durationSec: Number(at.durationSec) || 0, status: at.status, perSkill: at.perSkill || '' };
+  }
+
+  // -------- actions
+  var A = {};
+  A.info = function () { return { hasTeachers: store.list(T.teachers).length > 0, skills: SKILLS }; };
+  A.setupFirstTeacher = function (p) {
+    if (store.list(T.teachers).length) err('Setup is already done. Please sign in.');
+    var salt = util.uuid();
+    if (!p.password || String(p.password).length < 6) err('Password must be at least 6 characters.');
+    var t = { id: util.uuid(), username: clean(p.username, 40).toLowerCase(), name: clean(p.name, 80), passHash: hashPw(p.password, salt), salt: salt, role: 'admin', created: util.now() };
+    if (!t.username) err('Enter a username.');
+    store.insert(T.teachers, t);
+    return A.login({ role: 'teacher', username: t.username, password: p.password });
+  };
+  A.login = function (p) {
+    var u = clean(p.username, 60).toLowerCase(), pw = String(p.password || '');
+    var user = null;
+    if (p.role === 'teacher') {
+      var t = store.list(T.teachers).filter(function (x) { return String(x.username).toLowerCase() === u; })[0];
+      if (t && hashPw(pw, t.salt) === t.passHash) user = { role: 'teacher', id: t.id, name: t.name, admin: t.role === 'admin' };
+    } else {
+      var s = store.list(T.students).filter(function (x) { return String(x.username).toLowerCase() === u; })[0];
+      if (s && String(s.password) === pw.trim()) user = { role: 'student', id: s.id, name: s.name, teacherId: s.teacherId };
+    }
+    if (!user) err('Wrong username or password.');
+    var token = util.uuid() + util.uuid();
+    sessions.put(token, user);
+    return { token: token, user: user };
+  };
+  A.logout = function (p, me, token) { sessions.drop(token); return true; };
+
+  // ---- teacher
+  A.bootstrap = function (p, me) {
+    var tid = me.id;
+    var students = store.list(T.students).filter(function (s) { return String(s.teacherId) === String(tid); }).map(stuPub);
+    var assignments = store.list(T.assignments).filter(function (a) { return String(a.teacherId) === String(tid) && String(a.active) !== 'no'; });
+    var attempts = store.list(T.attempts).filter(function (a) { return String(a.teacherId) === String(tid); }).map(attemptSummary);
+    var counts = {};
+    store.list(T.questions).forEach(function (q) { if (String(q.active) !== 'no') counts[q.skill] = (counts[q.skill] || 0) + 1; });
+    return { me: me, skills: SKILLS, students: students, assignments: assignments, attempts: attempts, counts: counts };
+  };
+  A.addStudents = function (p, me) {
+    var list = p.students || [], taken = {}, out = [];
+    store.list(T.students).forEach(function (s) { taken[String(s.username).toLowerCase()] = 1; });
+    if (list.length > 400) err('Please add at most 400 students at a time.');
+    list.forEach(function (x) {
+      var name = clean(x.name, 80); if (!name) return;
+      var s = { id: util.uuid(), teacherId: me.id, name: name, className: clean(x.className || p.className, 40), grade: String(x.grade || p.grade || ''), username: makeUsername(name, taken), password: makePassword(), created: util.now() };
+      store.insert(T.students, s); out.push(stuPub(s));
+    });
+    return out;
+  };
+  function myStudent(id, me) { var s = byId(T.students, id); if (!s || String(s.teacherId) !== String(me.id)) err('Student not found.'); return s; }
+  A.updateStudent = function (p, me) {
+    myStudent(p.id, me);
+    var patch = { name: clean(p.name, 80), className: clean(p.className, 40), grade: String(p.grade || '') };
+    if (p.username) {
+      var u = clean(p.username, 30).toLowerCase().replace(/[^a-z0-9._-]/g, '');
+      var clash = store.list(T.students).some(function (s) { return String(s.username).toLowerCase() === u && String(s.id) !== String(p.id); });
+      if (clash) err('That username is already used.');
+      patch.username = u;
+    }
+    if (p.password) patch.password = clean(p.password, 30);
+    store.update(T.students, p.id, patch);
+    return stuPub(byId(T.students, p.id));
+  };
+  A.resetPassword = function (p, me) { myStudent(p.id, me); var pw = makePassword(); store.update(T.students, p.id, { password: pw }); return pw; };
+  A.deleteStudents = function (p, me) { (p.ids || []).forEach(function (id) { myStudent(id, me); store.remove(T.students, id); }); return true; };
+  A.createAssignment = function (p, me) {
+    var sk = (p.skillIds || []).filter(function (s) { return skill(s); });
+    if (!sk.length) err('Choose at least one skill.');
+    var studentIds = (p.studentIds || []).map(String);
+    if (!p.className && !studentIds.length) err('Choose a class or at least one student.');
+    var a = {
+      id: util.uuid(), teacherId: me.id, skillIds: sk.join(','),
+      title: clean(p.title, 120) || (sk.length === 1 ? skill(sk[0]).title : 'Mixed practice (' + sk.length + ' skills)'),
+      className: studentIds.length ? '' : clean(p.className, 40), studentIds: studentIds.join(','),
+      numQuestions: Math.max(1, Math.min(60, Number(p.numQuestions) || 10)), dueDate: clean(p.dueDate, 20),
+      maxAttempts: Math.max(0, Number(p.maxAttempts) || 0), showAnswers: p.showAnswers === 'no' ? 'no' : 'yes',
+      timeLimit: Math.max(0, Number(p.timeLimit) || 0), created: util.now(), active: 'yes'
+    };
+    store.insert(T.assignments, a);
+    return a;
+  };
+  A.deleteAssignment = function (p, me) {
+    var a = byId(T.assignments, p.id); if (!a || String(a.teacherId) !== String(me.id)) err('Not found.');
+    store.update(T.assignments, p.id, { active: 'no' }); return true;
+  };
+  A.getAttempt = function (p, me) {
+    var at = byId(T.attempts, p.id); if (!at || String(at.teacherId) !== String(me.id)) err('Not found.');
+    return { attempt: attemptSummary(at), review: review(at, true) };
+  };
+  A.deleteAttempt = function (p, me) {
+    var at = byId(T.attempts, p.id); if (!at || String(at.teacherId) !== String(me.id)) err('Not found.');
+    store.remove(T.attempts, p.id); return true;
+  };
+  A.listQuestions = function (p) {
+    return store.list(T.questions).filter(function (q) { return q.skill === p.skillId && String(q.active) !== 'no'; });
+  };
+  A.saveQuestion = function (p, me) {
+    var q = p.question || {};
+    if (!skill(q.skill)) err('Unknown skill.');
+    var rec = { skill: q.skill, q: clean(q.q, 1000), A: clean(q.A), B: clean(q.B), C: clean(q.C), D: clean(q.D), answer: LETTERS.indexOf(q.answer) >= 0 ? q.answer : 'A', explain: clean(q.explain, 600) };
+    if (!rec.q || !rec.A || !rec.B) err('Write the question and at least choices A and B.');
+    if (!rec[rec.answer]) err('The correct answer cannot be an empty choice.');
+    if (q.id && byId(T.questions, q.id)) { store.update(T.questions, q.id, rec); return byId(T.questions, q.id); }
+    rec.id = 'tq_' + util.uuid().slice(0, 10); rec.svg = ''; rec.active = 'yes'; rec.source = 'teacher';
+    store.insert(T.questions, rec); return rec;
+  };
+  A.deleteQuestion = function (p) { if (byId(T.questions, p.id)) store.update(T.questions, p.id, { active: 'no' }); return true; };
+  A.changePassword = function (p, me) {
+    var t = byId(T.teachers, me.id);
+    if (hashPw(p.oldPassword || '', t.salt) !== t.passHash) err('Current password is wrong.');
+    if (!p.newPassword || String(p.newPassword).length < 6) err('New password must be at least 6 characters.');
+    var salt = util.uuid(); store.update(T.teachers, me.id, { salt: salt, passHash: hashPw(p.newPassword, salt) }); return true;
+  };
+  A.listTeachers = function (p, me) { if (!me.admin) err('Only the admin can do this.'); return store.list(T.teachers).map(pub); };
+  A.addTeacher = function (p, me) {
+    if (!me.admin) err('Only the admin can add teachers.');
+    var u = clean(p.username, 40).toLowerCase();
+    if (!u || !p.password || String(p.password).length < 6) err('Enter a username and a password of 6+ characters.');
+    if (store.list(T.teachers).some(function (t) { return String(t.username).toLowerCase() === u; })) err('That username is taken.');
+    var salt = util.uuid();
+    var t = { id: util.uuid(), username: u, name: clean(p.name, 80) || u, passHash: hashPw(p.password, salt), salt: salt, role: 'teacher', created: util.now() };
+    store.insert(T.teachers, t); return pub(t);
+  };
+
+  // ---- student
+  A.studentHome = function (p, me) {
+    var s = byId(T.students, me.id); if (!s) err('Your account was removed. Ask your teacher.');
+    var mine = store.list(T.attempts).filter(function (a) { return String(a.studentId) === String(s.id); });
+    var list = store.list(T.assignments).filter(function (a) { return visibleTo(a, s); }).map(function (a) {
+      var ats = mine.filter(function (x) { return String(x.assignmentId) === String(a.id); });
+      var done = ats.filter(function (x) { return x.status === 'submitted'; });
+      return { id: a.id, title: a.title, skills: assignmentSkills(a).map(function (id) { var k = skill(id); return k ? { id: k.id, title: k.title, grade: k.grade, domain: k.domain } : null; }).filter(Boolean),
+        numQuestions: a.numQuestions, dueDate: a.dueDate, maxAttempts: Number(a.maxAttempts) || 0, timeLimit: Number(a.timeLimit) || 0, showAnswers: a.showAnswers, created: a.created,
+        inProgress: ats.some(function (x) { return x.status !== 'submitted'; }),
+        attempts: done.map(attemptSummary) };
+    });
+    return { me: { id: s.id, name: s.name, className: s.className, grade: s.grade }, assignments: list };
+  };
+  A.startAttempt = function (p, me) {
+    var s = byId(T.students, me.id), a = byId(T.assignments, p.assignmentId);
+    if (!s || !a || !visibleTo(a, s)) err('This assignment is not available.');
+    var mine = store.list(T.attempts).filter(function (x) { return String(x.studentId) === String(s.id) && String(x.assignmentId) === String(a.id); });
+    var open = mine.filter(function (x) { return x.status !== 'submitted'; })[0];
+    var qmap = {}; store.list(T.questions).forEach(function (q) { qmap[q.id] = q; });
+    if (!open) {
+      var done = mine.filter(function (x) { return x.status === 'submitted'; }).length;
+      if (Number(a.maxAttempts) > 0 && done >= Number(a.maxAttempts)) err('You have used all your tries for this assignment.');
+      var qs = pickQuestions(a);
+      if (!qs.length) err('No questions are available for this skill yet.');
+      open = { id: util.uuid(), assignmentId: a.id, studentId: s.id, teacherId: a.teacherId, skillIds: a.skillIds, questionIds: qs.map(function (q) { return q.id; }).join(','), answers: '', score: '', total: qs.length, percent: '', started: util.now(), submitted: '', durationSec: 0, status: 'in_progress', perSkill: '' };
+      store.insert(T.attempts, open);
+    }
+    return { attemptId: open.id, title: a.title, timeLimit: Number(a.timeLimit) || 0, started: open.started, answers: String(open.answers || '').split(','),
+      questions: ids(open.questionIds).map(function (id) { return qmap[id] ? stripQ(qmap[id]) : null; }).filter(Boolean) };
+  };
+  function myAttempt(id, me) { var at = byId(T.attempts, id); if (!at || String(at.studentId) !== String(me.id)) err('Not found.'); return at; }
+  function normAnswers(list, n) { var out = []; for (var i = 0; i < n; i++) { var v = (list || [])[i]; out.push(LETTERS.indexOf(v) >= 0 ? v : ''); } return out.join(','); }
+  A.saveProgress = function (p, me) {
+    var at = myAttempt(p.attemptId, me); if (at.status === 'submitted') return true;
+    store.update(T.attempts, at.id, { answers: normAnswers(p.answers, ids(at.questionIds).length) }); return true;
+  };
+  A.submitAttempt = function (p, me) {
+    var at = myAttempt(p.attemptId, me);
+    if (at.status === 'submitted') err('This test was already submitted.');
+    var qids = ids(at.questionIds), ans = normAnswers(p.answers, qids.length).split(',');
+    var qmap = {}; store.list(T.questions).forEach(function (q) { qmap[q.id] = q; });
+    var score = 0, per = {};
+    qids.forEach(function (id, i) {
+      var q = qmap[id]; if (!q) return;
+      per[q.skill] = per[q.skill] || [0, 0]; per[q.skill][1]++;
+      if (ans[i] && ans[i] === q.answer) { score++; per[q.skill][0]++; }
+    });
+    var perStr = Object.keys(per).map(function (k) { return k + ':' + per[k][0] + '/' + per[k][1]; }).join(';');
+    var patch = { answers: ans.join(','), score: score, total: qids.length, percent: Math.round(score * 100 / Math.max(1, qids.length)), submitted: util.now(), durationSec: Math.max(0, Math.round(Number(p.durationSec) || 0)), status: 'submitted', perSkill: perStr };
+    store.update(T.attempts, at.id, patch);
+    var a = byId(T.assignments, at.assignmentId), show = !a || a.showAnswers !== 'no';
+    var full = byId(T.attempts, at.id);
+    return { attempt: attemptSummary(full), review: review(full, show), showAnswers: show };
+  };
+  A.getMyAttempt = function (p, me) {
+    var at = myAttempt(p.id, me), a = byId(T.assignments, at.assignmentId), show = !a || a.showAnswers !== 'no';
+    return { attempt: attemptSummary(at), review: review(at, show), showAnswers: show, title: a ? a.title : '' };
+  };
+
+  var OPEN = { info: 1, login: 1, setupFirstTeacher: 1 };
+  var STUDENT = { studentHome: 1, startAttempt: 1, saveProgress: 1, submitAttempt: 1, getMyAttempt: 1, logout: 1 };
+  return {
+    handle: function (action, payload, token) {
+      if (!A[action]) err('Unknown action.');
+      if (OPEN[action]) return A[action](payload || {});
+      var me = sessions.get(token);
+      if (!me) err('SESSION_EXPIRED');
+      if (me.role === 'student' && !STUDENT[action]) err('Not allowed.');
+      return A[action](payload || {}, me, token);
+    }
+  };
+}
+
